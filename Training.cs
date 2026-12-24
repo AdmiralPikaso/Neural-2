@@ -4,7 +4,8 @@ internal static class Training
 {
     private const int Epochs = 300;
 
-    internal static (StudentNetwork Network, string Report) Run(string dataFolder, string modelPath)
+    internal static (StudentNetwork Student, LibraryNetwork Library, string Report) Run(
+        string dataFolder, string modelPath, string libraryModelPath)
     {
         Example[] train = Dataset.Load(dataFolder, test: false, augment: true);
         int[] missing = Enumerable.Range(0, GreekAlphabet.Symbols.Count)
@@ -14,21 +15,30 @@ internal static class Training
                 + string.Join(", ", missing.Select(i => GreekAlphabet.Symbols[i])) + ".");
 
         Example[] test = Dataset.Load(dataFolder, test: true);
-        var network = new StudentNetwork();
+        var student = new StudentNetwork();
         int[] order = Enumerable.Range(0, train.Length).ToArray();
         double loss = 0;
         for (int epoch = 0; epoch < Epochs; epoch++)
-            loss = network.TrainEpoch(train, order);
+            loss = student.TrainEpoch(train, order);
         if (!double.IsFinite(loss))
-            throw new InvalidOperationException("Ошибка обучения достигла недопустимого значения.");
+            throw new InvalidOperationException("Ошибка обучения самописной сети достигла недопустимого значения.");
 
-        network.Save(modelPath);
+        var library = new LibraryNetwork();
+        double libraryLoss = library.Train(train, Epochs);
+        if (!double.IsFinite(libraryLoss))
+            throw new InvalidOperationException("Ошибка обучения библиотечной сети достигла недопустимого значения.");
+
+        student.Save(modelPath);
+        library.Save(libraryModelPath);
         string report = $"Эпохи  {Epochs}\r\nПримеры с вариациями  {train.Length}\r\n"
-            + $"Ошибка обучения  {loss:F4}\r\n\r\n" + Evaluate(network, test);
-        return (network, report);
+            + $"Ошибка обучения (самописная)  {loss:F4}\r\n"
+            + $"Ошибка обучения (Accord.Neuro)  {libraryLoss:F4}\r\n\r\n"
+            + "Самописная сеть:\r\n" + Evaluate(student.Predict, test) + "\r\n\r\n"
+            + "Библиотечная сеть Accord.Neuro:\r\n" + Evaluate(library.Predict, test);
+        return (student, library, report);
     }
 
-    private static string Evaluate(StudentNetwork network, Example[] test)
+    private static string Evaluate(Func<double[], double[]> predict, Example[] test)
     {
         if (test.Length == 0)
             return "Проверочная выборка пуста.";
@@ -38,7 +48,7 @@ internal static class Training
         int correct = 0;
         foreach (Example example in test)
         {
-            double[] scores = network.Predict(example.Features);
+            double[] scores = predict(example.Features);
             int prediction = Array.IndexOf(scores, scores.Max());
             matrix[example.Label, prediction]++;
             if (prediction == example.Label)

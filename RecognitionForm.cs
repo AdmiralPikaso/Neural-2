@@ -14,14 +14,17 @@ internal sealed class RecognitionForm : Form
     private readonly Button trainButton = new() { Text = "Обучить", AutoSize = true };
     private readonly Button folderButton = new() { Text = "Папка выборок", AutoSize = true };
     private readonly TextBox details = new() { Dock = DockStyle.Fill, ReadOnly = true, Multiline = true,
-        ScrollBars = ScrollBars.Vertical, WordWrap = false, BackColor = Color.White };
+        ScrollBars = ScrollBars.Both, WordWrap = false, BackColor = Color.White,
+        Font = new Font("Consolas", 10) };
     private readonly Label status = new() { Dock = DockStyle.Fill, AutoEllipsis = true, TextAlign = ContentAlignment.MiddleLeft };
     private readonly System.Windows.Forms.Timer frames = new() { Interval = 100 };
     private WebCamera? camera;
     private StudentNetwork? network;
+    private LibraryNetwork? library;
     private string dataFolder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
         "Neural-2");
     private string ModelPath => Path.Combine(dataFolder, "model.bin");
+    private string LibraryPath => Path.Combine(dataFolder, "library.bin");
     private bool training;
 
     public RecognitionForm()
@@ -214,17 +217,27 @@ internal sealed class RecognitionForm : Form
             Glyph? glyph = PreviewGlyph(image);
             if (glyph is null)
                 return;
-            if (network is null)
+            if (network is null || library is null)
             {
-                status.Text = "Сначала соберите примеры и обучите сеть.";
+                status.Text = "Сначала соберите примеры и обучите обе сети.";
                 return;
             }
-            double[] scores = network.Predict(glyph.GetFeatures());
-            int[] order = Enumerable.Range(0, scores.Length).OrderByDescending(i => scores[i]).ToArray();
-            int best = order[0];
-            details.Text = $"Буква {GreekAlphabet.Symbols[best]} — {GreekAlphabet.Names[best]}\r\n\r\n"
-                + string.Join("\r\n", order.Select(i => $"{GreekAlphabet.Symbols[i]}  {scores[i]:P1}"));
-            status.Text = "Кадр распознан.";
+            double[] features = glyph.GetFeatures();
+            double[] studentScores = network.Predict(features);
+            double[] libraryScores = library.Predict(features);
+            int studentBest = Array.IndexOf(studentScores, studentScores.Max());
+            int libraryBest = Array.IndexOf(libraryScores, libraryScores.Max());
+            var lines = new List<string>
+            {
+                $"Самописная:    {GreekAlphabet.Symbols[studentBest]} — {GreekAlphabet.Names[studentBest]}, {studentScores[studentBest]:P1}",
+                $"Библиотечная:  {GreekAlphabet.Symbols[libraryBest]} — {GreekAlphabet.Names[libraryBest]}, {libraryScores[libraryBest]:P1}",
+                "",
+                "Буква  самописн.  Accord"
+            };
+            for (int i = 0; i < GreekAlphabet.Symbols.Count; i++)
+                lines.Add($"{GreekAlphabet.Symbols[i]}      {studentScores[i],7:P1}  {libraryScores[i],6:P1}");
+            details.Text = string.Join("\r\n", lines);
+            status.Text = "Кадр распознан обеими сетями.";
         }
         catch (Exception exception)
         {
@@ -265,25 +278,35 @@ internal sealed class RecognitionForm : Form
     private void LoadModel()
     {
         network = null;
+        library = null;
         details.Clear();
+        string? problem = null;
         try
         {
             if (File.Exists(ModelPath))
                 network = StudentNetwork.Load(ModelPath);
-            status.Text = network is null ? $"Папка выборок · {dataFolder}" : $"Модель загружена · {dataFolder}";
         }
-        catch (IOException exception)
+        catch (Exception exception) when (exception is IOException or InvalidDataException or UnauthorizedAccessException)
         {
-            status.Text = $"Не удалось загрузить модель. {exception.Message}";
+            problem = $"самописная модель — {exception.Message}";
         }
-        catch (InvalidDataException exception)
+        try
         {
-            status.Text = $"Не удалось загрузить модель. {exception.Message}";
+            if (File.Exists(LibraryPath))
+                library = LibraryNetwork.Load(LibraryPath);
         }
-        catch (UnauthorizedAccessException exception)
+        catch (Exception exception) when (exception is IOException or InvalidDataException or UnauthorizedAccessException)
         {
-            status.Text = $"Не удалось загрузить модель. {exception.Message}";
+            problem ??= $"библиотечная модель — {exception.Message}";
         }
+        if (problem is not null)
+            status.Text = $"Не удалось загрузить модель. {problem}";
+        else if (network is not null && library is not null)
+            status.Text = $"Модели загружены · {dataFolder}";
+        else if (network is not null || library is not null)
+            status.Text = $"Загружена только одна модель — обучите сети заново. · {dataFolder}";
+        else
+            status.Text = $"Папка выборок · {dataFolder}";
     }
 
     private async Task TrainAsync()
@@ -294,8 +317,9 @@ internal sealed class RecognitionForm : Form
         details.Clear();
         try
         {
-            var result = await Task.Run(() => Training.Run(dataFolder, ModelPath));
-            network = result.Network;
+            var result = await Task.Run(() => Training.Run(dataFolder, ModelPath, LibraryPath));
+            network = result.Student;
+            library = result.Library;
             details.Text = result.Report;
             status.Text = "Обучение завершено. Модель сохранена.";
         }
